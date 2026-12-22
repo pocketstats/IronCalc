@@ -1039,17 +1039,31 @@ fn stringify(
                 }
             }
             OpUnary::Percentage => {
-                format!(
-                    "{}%",
-                    stringify(
-                        right,
-                        context,
-                        displace_data,
-                        export_to_excel,
-                        locale,
-                        language
-                    )
-                )
+                let operand = stringify(
+                    right,
+                    context,
+                    displace_data,
+                    export_to_excel,
+                    locale,
+                    language,
+                );
+                // What binds less than the percent sign: `(A1+B1)%` is not `A1+B1%`
+                if matches!(
+                    **right,
+                    OpPowerKind { .. }
+                        | OpProductKind { .. }
+                        | OpSumKind { .. }
+                        | OpConcatenateKind { .. }
+                        | CompareKind { .. }
+                        | UnaryKind {
+                            kind: OpUnary::Minus,
+                            ..
+                        }
+                ) {
+                    format!("({operand})%")
+                } else {
+                    format!("{operand}%")
+                }
             }
         },
         ErrorKind(kind) => format!("{kind}"),

@@ -318,6 +318,8 @@ mod tests {
         assert_eq!(quote_name("Data,2024"), "'Data,2024'");
         assert_eq!(quote_name("Data;2024"), "'Data;2024'");
         assert_eq!(quote_name("Data{2024}"), "'Data{2024}'");
+        assert_eq!(quote_name("R&D"), "'R&D'");
+        assert_eq!(quote_name("Data_2024.v1"), "Data_2024.v1");
 
         assert_eq!(quote_name("2024"), "'2024'");
         assert_eq!(quote_name("1Data"), "'1Data'");
