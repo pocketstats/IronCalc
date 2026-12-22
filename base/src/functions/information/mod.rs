@@ -295,6 +295,10 @@ impl<'a> Model<'a> {
                     }
                 }
             }
+            // A whole table (`Table1` or `Table1[]`) is parsed into its data range
+            Node::RangeKind { sheet_index, .. } => {
+                return CalcResult::Number(*sheet_index as f64 + 1.0)
+            }
             Node::NamedVariableKind { name, id: _ } => {
                 return CalcResult::Error {
                     error: Error::NAME,
