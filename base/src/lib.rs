@@ -58,6 +58,7 @@ mod implicit_intersection;
 pub mod links;
 mod merged_cells;
 mod model;
+pub mod recalc;
 mod styles;
 mod tz;
 mod units;
