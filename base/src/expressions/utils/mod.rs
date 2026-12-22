@@ -257,9 +257,10 @@ pub fn is_valid_identifier(name: &str) -> bool {
 
 fn name_needs_quoting(name: &str) -> bool {
     let chars = name.chars();
-    // it contains any of these characters: ()'$,;-+{} or space
+    // it contains a space or any punctuation other than `_` and `.`, much of which
+    // is an operator: an unquoted R&D!A1 means R & D!A1
     for (i, char) in chars.enumerate() {
-        if [' ', '(', ')', '\'', '$', ',', ';', '-', '+', '{', '}'].contains(&char) {
+        if char == ' ' || (char.is_ascii_punctuation() && char != '_' && char != '.') {
             return true;
         }
         // if it starts with a number
@@ -304,6 +305,8 @@ mod tests {
         assert_eq!(quote_name("Data,2024"), "'Data,2024'");
         assert_eq!(quote_name("Data;2024"), "'Data;2024'");
         assert_eq!(quote_name("Data{2024}"), "'Data{2024}'");
+        assert_eq!(quote_name("R&D"), "'R&D'");
+        assert_eq!(quote_name("Data_2024.v1"), "Data_2024.v1");
 
         assert_eq!(quote_name("2024"), "'2024'");
         assert_eq!(quote_name("1Data"), "'1Data'");

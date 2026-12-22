@@ -433,6 +433,39 @@ fn sumif_static_result(args: &[Node]) -> StaticResult {
     }
 }
 
+/// Signature of the `*IFS` functions: `first` leading vectors (the value range)
+/// followed by (criteria_range, criteria) pairs. Criteria are scalars, so a range
+/// is intersected in a legacy formula and lifted over in an array formula.
+fn args_signature_ifs(arg_count: usize, first: usize) -> Vec<Signature> {
+    (0..arg_count)
+        .map(|i| {
+            if i >= first && (i - first) % 2 == 1 {
+                Signature::Scalar
+            } else {
+                Signature::Vector
+            }
+        })
+        .collect()
+}
+
+/// The `*IFS` functions return one value per element of their criteria.
+fn ifs_static_result(args: &[Node], first: usize) -> StaticResult {
+    let (mut rows, mut columns) = (0, 0);
+    for criteria in args.iter().skip(first + 1).step_by(2) {
+        if let StaticResult::Array(r, c) | StaticResult::Range(r, c) =
+            run_static_analysis_on_node(criteria)
+        {
+            rows = rows.max(r);
+            columns = columns.max(c);
+        }
+    }
+    if rows == 0 && columns == 0 {
+        StaticResult::Scalar
+    } else {
+        StaticResult::Array(rows, columns)
+    }
+}
+
 fn static_analysis_offset(args: &[Node]) -> StaticResult {
     // If first argument is a single cell reference and there are no4th and 5th argument,
     // or they are 1, then it is a scalar
@@ -588,7 +621,7 @@ fn args_signature_sheet(arg_count: usize) -> Vec<Signature> {
     if arg_count == 0 {
         vec![]
     } else if arg_count == 1 {
-        vec![Signature::Scalar]
+        vec![Signature::Vector]
     } else {
         vec![Signature::Error; arg_count]
     }
@@ -1024,7 +1057,7 @@ fn get_function_args_signature(kind: &Function, arg_count: usize) -> Vec<Signatu
         Function::Sqrtpi => args_signature_scalars(arg_count, 1, 0),
         Function::Sum => vec![Signature::Vector; arg_count],
         Function::Sumif => args_signature_sumif_spill(arg_count),
-        Function::Sumifs => vec![Signature::Vector; arg_count],
+        Function::Sumifs => args_signature_ifs(arg_count, 1),
         Function::Tan => args_signature_scalars(arg_count, 1, 0),
         Function::Tanh => args_signature_scalars(arg_count, 1, 0),
         Function::ErrorType => args_signature_scalars(arg_count, 1, 0),
@@ -1118,14 +1151,14 @@ fn get_function_args_signature(kind: &Function, arg_count: usize) -> Vec<Signatu
         Function::Avedev => vec![Signature::Vector; arg_count],
         Function::Averagea => vec![Signature::Vector; arg_count],
         Function::Averageif => args_signature_sumif(arg_count),
-        Function::Averageifs => vec![Signature::Vector; arg_count],
+        Function::Averageifs => args_signature_ifs(arg_count, 1),
         Function::Count => vec![Signature::Vector; arg_count],
         Function::Counta => vec![Signature::Vector; arg_count],
         Function::Countblank => vec![Signature::Vector; arg_count],
         Function::Countif => args_signature_sumif(arg_count),
-        Function::Countifs => vec![Signature::Vector; arg_count],
-        Function::Maxifs => vec![Signature::Vector; arg_count],
-        Function::Minifs => vec![Signature::Vector; arg_count],
+        Function::Countifs => args_signature_ifs(arg_count, 0),
+        Function::Maxifs => args_signature_ifs(arg_count, 1),
+        Function::Minifs => args_signature_ifs(arg_count, 1),
         Function::Date => args_signature_scalars(arg_count, 3, 0),
         Function::Datedif => args_signature_scalars(arg_count, 3, 0),
         Function::Datevalue => args_signature_scalars(arg_count, 1, 0),
@@ -1674,23 +1707,23 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Sqrtpi => StaticResult::Scalar,
         Function::Sum => StaticResult::Scalar,
         Function::Sumif => sumif_static_result(args),
-        Function::Sumifs => not_implemented(args),
+        Function::Sumifs => ifs_static_result(args, 1),
         Function::Tan => scalar_arguments(args),
         Function::Tanh => scalar_arguments(args),
         Function::ErrorType => not_implemented(args),
-        Function::Isblank => not_implemented(args),
-        Function::Iserr => not_implemented(args),
-        Function::Iserror => not_implemented(args),
+        Function::Isblank => scalar_arguments(args),
+        Function::Iserr => scalar_arguments(args),
+        Function::Iserror => scalar_arguments(args),
         Function::Iseven => not_implemented(args),
         Function::Isformula => not_implemented(args),
-        Function::Islogical => not_implemented(args),
-        Function::Isna => not_implemented(args),
-        Function::Isnontext => not_implemented(args),
-        Function::Isnumber => not_implemented(args),
+        Function::Islogical => scalar_arguments(args),
+        Function::Isna => scalar_arguments(args),
+        Function::Isnontext => scalar_arguments(args),
+        Function::Isnumber => scalar_arguments(args),
         Function::Isodd => not_implemented(args),
         Function::Isomitted => not_implemented(args),
         Function::Isref => not_implemented(args),
-        Function::Istext => not_implemented(args),
+        Function::Istext => scalar_arguments(args),
         Function::Na => StaticResult::Scalar,
         Function::Sheet => StaticResult::Scalar,
         Function::Type => not_implemented(args),
@@ -1737,7 +1770,7 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Concat => not_implemented(args),
         Function::Concatenate => not_implemented(args),
         Function::Exact => not_implemented(args),
-        Function::Find => not_implemented(args),
+        Function::Find => scalar_arguments(args),
         // LEFT/MID/RIGHT broadcast element-wise: an array/range argument yields an array.
         Function::Left => scalar_arguments(args),
         Function::Len => not_implemented(args),
@@ -1746,7 +1779,7 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Mid => scalar_arguments(args),
         Function::Rept => not_implemented(args),
         Function::Right => scalar_arguments(args),
-        Function::Search => not_implemented(args),
+        Function::Search => scalar_arguments(args),
         Function::Substitute => not_implemented(args),
         Function::Regexextract => {
             if args.len() == 3 {
@@ -1789,14 +1822,14 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Averagea => not_implemented(args),
         Function::Avedev => not_implemented(args),
         Function::Averageif => not_implemented(args),
-        Function::Averageifs => not_implemented(args),
+        Function::Averageifs => ifs_static_result(args, 1),
         Function::Count => not_implemented(args),
         Function::Counta => not_implemented(args),
         Function::Countblank => not_implemented(args),
-        Function::Countif => not_implemented(args),
-        Function::Countifs => not_implemented(args),
-        Function::Maxifs => not_implemented(args),
-        Function::Minifs => not_implemented(args),
+        Function::Countif => ifs_static_result(args, 0),
+        Function::Countifs => ifs_static_result(args, 0),
+        Function::Maxifs => ifs_static_result(args, 1),
+        Function::Minifs => ifs_static_result(args, 1),
         // DATE broadcasts element-wise: an array/range argument yields an array.
         Function::Date => scalar_arguments(args),
         Function::Datedif => not_implemented(args),

@@ -969,7 +969,6 @@ fn stringify(
                     | WrongReferenceKind { .. }
                     | WrongRangeKind { .. }
                     | OpRangeKind { .. }
-                    | OpConcatenateKind { .. }
                     | OpProductKind { .. }
                     | FunctionKind { .. }
                     | NamedFunctionKind { .. }
@@ -981,12 +980,16 @@ fn stringify(
                     | NamedVariableKind { .. }
                     | ImplicitIntersection { .. }
                     | SpillRangeOperator { .. }
-                    | CompareKind { .. }
                     | ErrorKind(_)
                     | ParseErrorKind { .. }
                     | EmptyArgKind => false,
 
-                    OpPowerKind { .. } | OpSumKind { .. } | UnaryKind { .. } => true,
+                    // What binds less than the minus: `-(A1=B1)` is not `-A1=B1`
+                    OpPowerKind { .. }
+                    | OpSumKind { .. }
+                    | OpConcatenateKind { .. }
+                    | CompareKind { .. }
+                    | UnaryKind { .. } => true,
                 };
                 if needs_parentheses {
                     format!(
@@ -1015,17 +1018,31 @@ fn stringify(
                 }
             }
             OpUnary::Percentage => {
-                format!(
-                    "{}%",
-                    stringify(
-                        right,
-                        context,
-                        displace_data,
-                        export_to_excel,
-                        locale,
-                        language
-                    )
-                )
+                let operand = stringify(
+                    right,
+                    context,
+                    displace_data,
+                    export_to_excel,
+                    locale,
+                    language,
+                );
+                // What binds less than the percent sign: `(A1+B1)%` is not `A1+B1%`
+                if matches!(
+                    **right,
+                    OpPowerKind { .. }
+                        | OpProductKind { .. }
+                        | OpSumKind { .. }
+                        | OpConcatenateKind { .. }
+                        | CompareKind { .. }
+                        | UnaryKind {
+                            kind: OpUnary::Minus,
+                            ..
+                        }
+                ) {
+                    format!("({operand})%")
+                } else {
+                    format!("{operand}%")
+                }
             }
         },
         ErrorKind(kind) => format!("{kind}"),

@@ -1,11 +1,14 @@
 use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::expressions::types::CellReferenceIndex;
-use crate::functions::util::build_criteria;
+use crate::functions::util::{build_criteria, criterion_key, MatchKey};
 use crate::{
+    arithmetic::bcast_idx,
     calc_result::{CalcResult, Range},
+    cast::calc_result_to_array_node,
     expressions::parser::{ArrayNode, Node},
     expressions::token::Error,
     model::Model,
+    types::Cell,
 };
 
 /// A compiled criterion predicate, as returned by `build_criteria`.
@@ -27,7 +30,161 @@ fn array_node_to_calc_result(node: &ArrayNode, cell: CellReferenceIndex) -> Calc
     }
 }
 
+/// The literal formula node for one array element.
+fn array_node_to_node(node: &ArrayNode) -> Node {
+    match node {
+        ArrayNode::Number(n) => Node::NumberKind(*n),
+        ArrayNode::Boolean(b) => Node::BooleanKind(*b),
+        ArrayNode::String(s) => Node::StringKind(s.clone()),
+        ArrayNode::Error(e) => Node::ErrorKind(e.clone()),
+        // As a criterion, an empty cell means 0.
+        ArrayNode::Empty => Node::NumberKind(0.0),
+    }
+}
+
 impl<'a> Model<'a> {
+    /// Rows of a one-column range whose cell matches `key`, from an index built on first use. `None` when the range is short or holds
+    /// formulas, whose values can change during an evaluation.
+    fn rows_matching(&mut self, range: &Range, key: &MatchKey) -> Option<Vec<i32>> {
+        let (sheet, column) = (range.left.sheet, range.left.column);
+        let (first, last) = (range.left.row, range.right.row);
+        if column != range.right.column || last - first < 64 {
+            return None;
+        }
+        let area = (sheet, column, first, last);
+        if !self.match_index.contains_key(&area) {
+            let index = self.build_match_index(sheet, column, first, last);
+            self.match_index.insert(area, index);
+        }
+        let index = self.match_index.get(&area)?.as_ref()?;
+        Some(index.get(key).cloned().unwrap_or_default())
+    }
+
+    fn build_match_index(
+        &self,
+        sheet: u32,
+        column: i32,
+        first: i32,
+        last: i32,
+    ) -> Option<crate::model::MatchIndex> {
+        let worksheet = self.workbook.worksheet(sheet).ok()?;
+        let last = last.min(worksheet.dimension().max_row);
+        let mut index: std::collections::HashMap<MatchKey, Vec<i32>> = Default::default();
+        for row in first..=last {
+            match worksheet.cell(row, column) {
+                Some(Cell::SharedString { si, .. }) => {
+                    let text = self.workbook.shared_strings.get(*si as usize)?;
+                    if let Some(key) = text.parse().ok().and_then(MatchKey::number) {
+                        index.entry(key).or_default().push(row);
+                    }
+                    let key = MatchKey::Text(text.to_lowercase());
+                    index.entry(key).or_default().push(row);
+                }
+                Some(Cell::NumberCell { v, .. }) => {
+                    if let Some(key) = MatchKey::number(*v) {
+                        index.entry(key).or_default().push(row);
+                    }
+                }
+                None
+                | Some(
+                    Cell::EmptyCell { .. } | Cell::BooleanCell { .. } | Cell::ErrorCell { .. },
+                ) => {}
+                Some(_) => return None,
+            }
+        }
+        Some(std::sync::Arc::new(index))
+    }
+
+    /// The row offsets worth testing: the shortest indexed criterion's matches,
+    /// or `None` to test every row. All criteria are still checked on each.
+    fn candidate_offsets(&mut self, ranges: &[Range], criteria: &[CalcResult]) -> Option<Vec<i32>> {
+        let height = ranges.first().map(|r| r.right.row - r.left.row)?;
+        let mut best: Option<Vec<i32>> = None;
+        for (range, criterion) in ranges.iter().zip(criteria) {
+            if range.right.row - range.left.row != height {
+                return None;
+            }
+            let Some(key) = criterion_key(criterion, self.locale) else {
+                continue;
+            };
+            if let Some(rows) = self.rows_matching(range, &key) {
+                if best.as_ref().is_none_or(|b| rows.len() < b.len()) {
+                    best = Some(rows.iter().map(|r| r - range.left.row).collect());
+                }
+            }
+        }
+        best
+    }
+
+    /// When any criterion of an `*IFS` call is an array or a multi-cell range,
+    /// evaluates the function once per element (broadcasting the criteria against
+    /// each other) and returns the array of results. Returns `None` when every
+    /// criterion is a scalar and the ordinary path applies.
+    pub(crate) fn lift_criteria(
+        &mut self,
+        args: &[Node],
+        first: usize,
+        cell: CellReferenceIndex,
+        scalar: impl Fn(&mut Self, &[Node], CellReferenceIndex) -> CalcResult,
+    ) -> Option<CalcResult> {
+        let mut arrays: Vec<(usize, Vec<Vec<ArrayNode>>)> = Vec::new();
+        for index in (first + 1..args.len()).step_by(2) {
+            // Literals and plain references are scalars; don't evaluate them twice.
+            if matches!(
+                args[index],
+                Node::NumberKind(_)
+                    | Node::StringKind(_)
+                    | Node::BooleanKind(_)
+                    | Node::ReferenceKind { .. }
+            ) {
+                continue;
+            }
+            match self.evaluate_node_in_context(&args[index], cell) {
+                CalcResult::Array(a) => arrays.push((index, a)),
+                CalcResult::Range { left, right }
+                    if left.sheet == right.sheet
+                        && (left.row != right.row || left.column != right.column) =>
+                {
+                    arrays.push((index, self.evaluate_range(left, right)))
+                }
+                _ => {}
+            }
+        }
+        if arrays.is_empty() {
+            return None;
+        }
+        let rows = arrays.iter().map(|(_, a)| a.len()).max().unwrap_or(0);
+        let columns = arrays
+            .iter()
+            .map(|(_, a)| a.first().map_or(0, |r| r.len()))
+            .max()
+            .unwrap_or(0);
+        let mut call = args.to_vec();
+        let mut output = Vec::with_capacity(rows);
+        for i in 0..rows {
+            let mut out_row = Vec::with_capacity(columns);
+            for j in 0..columns {
+                let mut hole = false;
+                for (index, array) in &arrays {
+                    let element = bcast_idx(array.len(), i)
+                        .and_then(|r| array.get(r))
+                        .and_then(|r| bcast_idx(r.len(), j).and_then(|c| r.get(c)));
+                    match element {
+                        Some(e) => call[*index] = array_node_to_node(e),
+                        None => hole = true,
+                    }
+                }
+                out_row.push(if hole {
+                    ArrayNode::Error(Error::NA)
+                } else {
+                    calc_result_to_array_node(scalar(self, &call, cell))
+                });
+            }
+            output.push(out_row);
+        }
+        Some(CalcResult::Array(output))
+    }
+
     pub(crate) fn fn_countif(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() == 2 {
             let arguments = vec![args[0].clone(), args[1].clone()];
@@ -53,6 +210,9 @@ impl<'a> Model<'a> {
 
     // FIXME: This function shares a lot of code with apply_ifs. Can we merge them?
     pub(crate) fn fn_countifs(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        if let Some(lifted) = self.lift_criteria(args, 0, cell, Self::fn_countifs) {
+            return lifted;
+        }
         let args_count = args.len();
         if args_count < 2 || !args_count.is_multiple_of(2) {
             return CalcResult::new_args_number_error(cell);
@@ -93,6 +253,23 @@ impl<'a> Model<'a> {
         }
 
         let mut total = 0.0;
+        if ranges[0].left.column == ranges[0].right.column {
+            if let Some(offsets) = self.candidate_offsets(ranges, &criteria) {
+                for offset in offsets {
+                    let matches = ranges.iter().zip(&fn_criteria).all(|(range, criterion)| {
+                        criterion(&self.evaluate_cell(CellReferenceIndex {
+                            sheet: range.left.sheet,
+                            row: range.left.row + offset,
+                            column: range.left.column,
+                        }))
+                    });
+                    if matches {
+                        total += 1.0;
+                    }
+                }
+                return CalcResult::Number(total);
+            }
+        }
         let first_range = &ranges[0];
         let left_row = first_range.left.row;
         let left_column = first_range.left.column;
@@ -243,6 +420,32 @@ impl<'a> Model<'a> {
             fn_criteria.push(build_criteria(criterion, self.locale));
         }
 
+        let offsets = if sum_range.left.column == sum_range.right.column
+            && sum_range.right.row - sum_range.left.row == ranges[0].right.row - ranges[0].left.row
+        {
+            self.candidate_offsets(ranges, &criteria)
+        } else {
+            None
+        };
+        if let Some(offsets) = offsets {
+            let mut apply = apply;
+            for offset in offsets {
+                // A one-row walk of `run_ifs`.
+                let at = |r: &Range| {
+                    let corner = CellReferenceIndex {
+                        row: r.left.row + offset,
+                        ..r.left
+                    };
+                    Range {
+                        left: corner,
+                        right: corner,
+                    }
+                };
+                let row_ranges: Vec<Range> = ranges.iter().map(at).collect();
+                self.run_ifs(&at(&sum_range), &row_ranges, &fn_criteria, cell, &mut apply)?;
+            }
+            return Ok(());
+        }
         self.run_ifs(&sum_range, ranges.as_slice(), &fn_criteria, cell, apply)
     }
 
@@ -440,6 +643,9 @@ impl<'a> Model<'a> {
     }
 
     pub(crate) fn fn_averageifs(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        if let Some(lifted) = self.lift_criteria(args, 1, cell, Self::fn_averageifs) {
+            return lifted;
+        }
         let mut total = 0.0;
         let mut count = 0.0;
 
@@ -462,6 +668,9 @@ impl<'a> Model<'a> {
     }
 
     pub(crate) fn fn_minifs(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        if let Some(lifted) = self.lift_criteria(args, 1, cell, Self::fn_minifs) {
+            return lifted;
+        }
         let mut min = f64::INFINITY;
         let apply_min = |value: f64| min = value.min(min);
         if let Err(e) = self.apply_ifs(args, cell, apply_min) {
@@ -475,6 +684,9 @@ impl<'a> Model<'a> {
     }
 
     pub(crate) fn fn_maxifs(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        if let Some(lifted) = self.lift_criteria(args, 1, cell, Self::fn_maxifs) {
+            return lifted;
+        }
         let mut max = -f64::INFINITY;
         let apply_max = |value: f64| max = value.max(max);
         if let Err(e) = self.apply_ifs(args, cell, apply_max) {

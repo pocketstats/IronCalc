@@ -54,6 +54,7 @@ mod cut_paste;
 mod functions;
 mod implicit_intersection;
 mod model;
+pub mod recalc;
 mod styles;
 mod tz;
 mod units;

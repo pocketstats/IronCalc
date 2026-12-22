@@ -223,7 +223,12 @@ pub struct Model<'a> {
     /// Evaluated CF results per cell, keyed by (sheet_index, row, column).
     /// Rebuilt from scratch on every call to evaluate_conditional_formatting().
     pub(crate) cf_cache: HashMap<(u32, i32, i32), Vec<CfCellResult>>,
+    /// Rows by value for long criteria ranges, so equality criteria needn't scan.
+    pub(crate) match_index: HashMap<(u32, i32, i32, i32), Option<MatchIndex>>,
 }
+
+/// Values to the rows holding them, ascending.
+pub(crate) type MatchIndex = std::sync::Arc<HashMap<crate::functions::util::MatchKey, Vec<i32>>>;
 
 // FIXME: Maybe this should be the same as CellReference
 /// A struct pointing to a cell
@@ -756,18 +761,10 @@ impl<'a> Model<'a> {
                 format!("Variable name \"{name}\" not found."),
             ),
             CompareKind { kind, left, right } => self.handle_comparison(left, right, cell, kind),
-            UnaryKind { kind, right } => {
-                let r = match self.get_number(right, cell) {
-                    Ok(f) => f,
-                    Err(s) => {
-                        return s;
-                    }
-                };
-                match kind {
-                    OpUnary::Minus => CalcResult::Number(-r),
-                    OpUnary::Percentage => CalcResult::Number(r / 100.0),
-                }
-            }
+            UnaryKind { kind, right } => match kind {
+                OpUnary::Minus => self.apply_number_unary(right, cell, |r| Ok(-r)),
+                OpUnary::Percentage => self.apply_number_unary(right, cell, |r| Ok(r / 100.0)),
+            },
             ErrorKind(kind) => CalcResult::new_error(kind.clone(), cell, "".to_string()),
             ParseErrorKind {
                 formula, message, ..
@@ -1408,6 +1405,14 @@ impl<'a> Model<'a> {
     // FIXME: CalcResult cannot be Array or Range, should we have a different type?
     pub(crate) fn evaluate_cell(&mut self, cell_reference: CellReferenceIndex) -> CalcResult {
         let original_cell = match self.fetch_cell(cell_reference) {
+            // Plain values, the bulk of a large workbook, need no bookkeeping.
+            Some(
+                c @ (Cell::EmptyCell { .. }
+                | Cell::BooleanCell { .. }
+                | Cell::NumberCell { .. }
+                | Cell::ErrorCell { .. }
+                | Cell::SharedString { .. }),
+            ) => return self.get_cell_value(c, cell_reference),
             Some(c) => c.clone(),
             None => return CalcResult::EmptyCell,
         };
@@ -1719,6 +1724,7 @@ impl<'a> Model<'a> {
             spill_cells: Vec::new(),
             support: HashMap::new(),
             cf_cache: HashMap::new(),
+            match_index: HashMap::new(),
         };
 
         model.parse_formulas();
@@ -3025,6 +3031,7 @@ impl<'a> Model<'a> {
     /// Phase 2 evaluates every remaining cell in natural order.  Because all spill areas have
     /// already been written, regular cells always read the correct spill values.
     pub fn evaluate(&mut self) {
+        self.match_index.clear();
         self.collect_spill_cells();
 
         let n = self.spill_cells.len();

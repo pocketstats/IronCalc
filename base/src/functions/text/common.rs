@@ -361,51 +361,7 @@ impl<'a> Model<'a> {
     ///  * If start_num is greater than the length of within_text, FIND and FINDB return the #VALUE! error value.
     ///    NB: FINDB is not implemented. It is the same as FIND function unless locale is a DBCS (Double Byte Character Set)
     pub(crate) fn fn_find(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() < 2 || args.len() > 3 {
-            return CalcResult::new_args_number_error(cell);
-        }
-        let find_text = match self.get_string(&args[0], cell) {
-            Ok(s) => s,
-            Err(s) => return s,
-        };
-        let within_text = match self.get_string(&args[1], cell) {
-            Ok(s) => s,
-            Err(s) => return s,
-        };
-        let start_num = if args.len() == 3 {
-            match self.get_number(&args[2], cell) {
-                Ok(s) => s.floor(),
-                Err(s) => return s,
-            }
-        } else {
-            1.0
-        };
-
-        if start_num < 1.0 {
-            return CalcResult::Error {
-                error: Error::VALUE,
-                origin: cell,
-                message: "Start num must be >= 1".to_string(),
-            };
-        }
-        let start_num = start_num as usize;
-
-        if start_num > within_text.len() {
-            return CalcResult::Error {
-                error: Error::VALUE,
-                origin: cell,
-                message: "Start num greater than length".to_string(),
-            };
-        }
-        if let Some(s) = find(&find_text, &within_text, start_num) {
-            CalcResult::Number(s as f64)
-        } else {
-            CalcResult::Error {
-                error: Error::VALUE,
-                origin: cell,
-                message: "Text not found".to_string(),
-            }
-        }
+        self.find_text(args, cell, find)
     }
 
     /// Same API as FIND but:
@@ -413,56 +369,9 @@ impl<'a> Model<'a> {
     ///  * It is case insensitive
     ///    SEARCH(find_text, within_text, [start_num])
     pub(crate) fn fn_search(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() < 2 || args.len() > 3 {
-            return CalcResult::new_args_number_error(cell);
-        }
-        let find_text = match self.get_string(&args[0], cell) {
-            Ok(s) => s,
-            Err(s) => return s,
-        };
-        let within_text = match self.get_string(&args[1], cell) {
-            Ok(s) => s,
-            Err(s) => return s,
-        };
-        let start_num = if args.len() == 3 {
-            match self.get_number(&args[2], cell) {
-                Ok(s) => s.floor(),
-                Err(s) => return s,
-            }
-        } else {
-            1.0
-        };
-
-        if start_num < 1.0 {
-            return CalcResult::Error {
-                error: Error::VALUE,
-                origin: cell,
-                message: "Start num must be >= 1".to_string(),
-            };
-        }
-        let start_num = start_num as usize;
-
-        if start_num > within_text.len() {
-            return CalcResult::Error {
-                error: Error::VALUE,
-                origin: cell,
-                message: "Start num greater than length".to_string(),
-            };
-        }
-        // SEARCH is case insensitive
-        if let Some(s) = search(
-            &find_text.to_lowercase(),
-            &within_text.to_lowercase(),
-            start_num,
-        ) {
-            CalcResult::Number(s as f64)
-        } else {
-            CalcResult::Error {
-                error: Error::VALUE,
-                origin: cell,
-                message: "Text not found".to_string(),
-            }
-        }
+        self.find_text(args, cell, |needle, text, start| {
+            search(&needle.to_lowercase(), &text.to_lowercase(), start)
+        })
     }
 
     // LEN, LEFT, RIGHT, MID, LOWER, UPPER, TRIM
@@ -642,6 +551,62 @@ impl<'a> Model<'a> {
     /// Evaluates a LEFT/RIGHT/MID argument into a scalar value or a 2-D array of
     /// values. References to a single cell collapse to a scalar; multi-cell ranges
     /// and array literals/spills become arrays that the result is broadcast over.
+    /// Shared FIND/SEARCH body, element-wise over array arguments.
+    fn find_text(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        find: fn(&str, &str, usize) -> Option<i32>,
+    ) -> CalcResult {
+        if args.len() < 2 || args.len() > 3 {
+            return CalcResult::new_args_number_error(cell);
+        }
+        let mut operands = Vec::with_capacity(3);
+        for arg in args {
+            match self.text_arg(arg, cell) {
+                Ok(o) => operands.push(o),
+                Err(e) => return e,
+            }
+        }
+        if args.len() == 2 {
+            operands.push(TextArg::Scalar(ArrayNode::Number(1.0)));
+        }
+        let start_numbers = match &operands[2] {
+            TextArg::Scalar(ArrayNode::String(s)) => match self.cast_number(s) {
+                Some(n) => TextArg::Scalar(ArrayNode::Number(n)),
+                None => {
+                    return CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "Expecting number".to_string(),
+                    )
+                }
+            },
+            TextArg::Scalar(ArrayNode::Boolean(b)) => {
+                TextArg::Scalar(ArrayNode::Number(if *b { 1.0 } else { 0.0 }))
+            }
+            TextArg::Scalar(n) => TextArg::Scalar(n.clone()),
+            TextArg::Array(a) => TextArg::Array(a.clone()),
+        };
+        let (needle, text) = (&operands[0], &operands[1]);
+        broadcast_text(cell, &[needle, text, &start_numbers], |i, j| {
+            let (needle, text, start) =
+                match (needle.elem(i, j), text.elem(i, j), start_numbers.elem(i, j)) {
+                    (Some(n), Some(t), Some(s)) => (n, t, s),
+                    _ => return Err(Error::NA),
+                };
+            let needle = array_node_to_string(needle)?;
+            let text = array_node_to_string(text)?;
+            let start = text_num_arg(start)?.floor();
+            if start < 1.0 || start as usize > text.len() {
+                return Err(Error::VALUE);
+            }
+            find(&needle, &text, start as usize)
+                .map(|n| ArrayNode::Number(n as f64))
+                .ok_or(Error::VALUE)
+        })
+    }
+
     fn text_arg(&mut self, node: &Node, cell: CellReferenceIndex) -> Result<TextArg, CalcResult> {
         match self.evaluate_node_in_context(node, cell) {
             err @ CalcResult::Error { .. } => Err(err),
