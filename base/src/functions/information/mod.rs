@@ -3,6 +3,7 @@ mod isomitted;
 use crate::functions::Function;
 use crate::{
     calc_result::CalcResult,
+    cast::calc_result_to_array_node,
     expressions::{
         parser::{ArrayNode, Node},
         token::Error,
@@ -24,103 +25,68 @@ fn get_system() -> String {
 }
 
 impl<'a> Model<'a> {
+    /// Tests the type of a value, element by element for arrays and ranges.
+    fn is_kind(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        test: fn(&ArrayNode) -> bool,
+    ) -> CalcResult {
+        if args.len() != 1 {
+            return CalcResult::new_args_number_error(cell);
+        }
+        let array = match self.evaluate_node_in_context(&args[0], cell) {
+            CalcResult::Array(a) => a,
+            CalcResult::Range { left, right } if left.sheet == right.sheet => {
+                self.evaluate_range(left, right)
+            }
+            value => return CalcResult::Boolean(test(&calc_result_to_array_node(value))),
+        };
+        if array.len() == 1 && array[0].len() == 1 {
+            return CalcResult::Boolean(test(&array[0][0]));
+        }
+        CalcResult::Array(
+            array
+                .iter()
+                .map(|row| row.iter().map(|v| ArrayNode::Boolean(test(v))).collect())
+                .collect(),
+        )
+    }
+
     pub(crate) fn fn_isnumber(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() == 1 {
-            match self.evaluate_node_in_context(&args[0], cell) {
-                CalcResult::Number(_) => return CalcResult::Boolean(true),
-                _ => {
-                    return CalcResult::Boolean(false);
-                }
-            };
-        }
-        CalcResult::new_args_number_error(cell)
+        self.is_kind(args, cell, |v| matches!(v, ArrayNode::Number(_)))
     }
+
     pub(crate) fn fn_istext(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() == 1 {
-            match self.evaluate_node_in_context(&args[0], cell) {
-                CalcResult::String(_) => return CalcResult::Boolean(true),
-                _ => {
-                    return CalcResult::Boolean(false);
-                }
-            };
-        }
-        CalcResult::new_args_number_error(cell)
+        self.is_kind(args, cell, |v| matches!(v, ArrayNode::String(_)))
     }
-    pub(crate) fn fn_isnontext(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() == 1 {
-            match self.evaluate_node_in_context(&args[0], cell) {
-                CalcResult::String(_) => return CalcResult::Boolean(false),
-                _ => {
-                    return CalcResult::Boolean(true);
-                }
-            };
-        }
-        CalcResult::new_args_number_error(cell)
-    }
+
     pub(crate) fn fn_islogical(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() == 1 {
-            match self.evaluate_node_in_context(&args[0], cell) {
-                CalcResult::Boolean(_) => return CalcResult::Boolean(true),
-                _ => {
-                    return CalcResult::Boolean(false);
-                }
-            };
-        }
-        CalcResult::new_args_number_error(cell)
+        self.is_kind(args, cell, |v| matches!(v, ArrayNode::Boolean(_)))
     }
+
     pub(crate) fn fn_isblank(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() == 1 {
-            match self.evaluate_node_in_context(&args[0], cell) {
-                CalcResult::EmptyCell => return CalcResult::Boolean(true),
-                _ => {
-                    return CalcResult::Boolean(false);
-                }
-            };
-        }
-        CalcResult::new_args_number_error(cell)
+        self.is_kind(args, cell, |v| matches!(v, ArrayNode::Empty))
     }
+
     pub(crate) fn fn_iserror(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() == 1 {
-            match self.evaluate_node_in_context(&args[0], cell) {
-                CalcResult::Error { .. } => return CalcResult::Boolean(true),
-                _ => {
-                    return CalcResult::Boolean(false);
-                }
-            };
-        }
-        CalcResult::new_args_number_error(cell)
+        self.is_kind(args, cell, |v| matches!(v, ArrayNode::Error(_)))
     }
-    pub(crate) fn fn_iserr(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() == 1 {
-            match self.evaluate_node_in_context(&args[0], cell) {
-                CalcResult::Error { error, .. } => {
-                    if Error::NA == error {
-                        return CalcResult::Boolean(false);
-                    } else {
-                        return CalcResult::Boolean(true);
-                    }
-                }
-                _ => {
-                    return CalcResult::Boolean(false);
-                }
-            };
-        }
-        CalcResult::new_args_number_error(cell)
-    }
+
     pub(crate) fn fn_isna(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() == 1 {
-            match self.evaluate_node_in_context(&args[0], cell) {
-                CalcResult::Error {
-                    error: Error::NA, ..
-                } => {
-                    return CalcResult::Boolean(true);
-                }
-                _ => {
-                    return CalcResult::Boolean(false);
-                }
-            };
-        }
-        CalcResult::new_args_number_error(cell)
+        self.is_kind(args, cell, |v| matches!(v, ArrayNode::Error(Error::NA)))
+    }
+
+    pub(crate) fn fn_isnontext(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        self.is_kind(args, cell, |v| !matches!(v, ArrayNode::String(_)))
+    }
+
+    pub(crate) fn fn_iserr(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        self.is_kind(
+            args,
+            cell,
+            |v| matches!(v, ArrayNode::Error(e) if *e != Error::NA),
+        )
     }
 
     // Returns true if it is a reference or evaluates to a reference
