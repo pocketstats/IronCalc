@@ -269,10 +269,11 @@ pub(crate) fn result_matches_regex(calc_result: &CalcResult, reg: &regex::Regex)
 fn result_is_equal_to_string(calc_result: &CalcResult, target: &str) -> bool {
     match calc_result {
         CalcResult::String(s) => {
-            if target == s.to_lowercase() {
-                return true;
+            if s.is_ascii() {
+                // `target` is already lowercase.
+                return s.eq_ignore_ascii_case(target);
             }
-            false
+            target == s.to_lowercase()
         }
         CalcResult::EmptyCell => target.is_empty(),
         _ => false,
@@ -369,6 +370,51 @@ fn result_is_equal_to_empty(calc_result: &CalcResult) -> bool {
 /// it as a date and, on success, fall back to numeric comparison against the
 /// resulting Excel serial. This is what lets COUNTIF/SUMIF/AVERAGEIF (and the
 /// *IFS variants) match date-serial cells with date-string criteria.
+/// What an equality criterion looks for, as a key into an index of cell values.
+#[derive(PartialEq, Eq, Hash, Clone, Debug)]
+pub(crate) enum MatchKey {
+    /// Lowercased text.
+    Text(String),
+    /// Bits of a number. Text that parses as a number matches it too.
+    Number(u64),
+}
+
+impl MatchKey {
+    /// `None` below 2: there, distinct numbers can be close enough to count as
+    /// equal in [`result_is_equal_to_number`], so their bits can't be compared.
+    pub(crate) fn number(f: f64) -> Option<MatchKey> {
+        (f.is_finite() && f.abs() >= 2.0).then(|| MatchKey::Number(f.to_bits()))
+    }
+}
+
+/// The key an equality criterion matches, or `None` for any other criterion
+/// (comparison, date, boolean, error, wildcard, blank, small number). Mirrors the
+/// equality branches of [`build_criteria`].
+pub(crate) fn criterion_key(value: &CalcResult, locale: &Locale) -> Option<MatchKey> {
+    let s = match value {
+        CalcResult::Number(f) => return MatchKey::number(*f),
+        CalcResult::String(s) => s,
+        _ => return None,
+    };
+    if s.starts_with('<') || s.starts_with('>') {
+        return None;
+    }
+    let v = s.strip_prefix('=').unwrap_or(s);
+    if let Ok(f) = v.parse::<f64>() {
+        return MatchKey::number(f);
+    }
+    if v.is_empty()
+        || v.contains('*')
+        || v.contains('?')
+        || v.to_lowercase().parse::<bool>().is_ok()
+        || is_english_error_string(v)
+        || parse_date_criterion(v, locale).is_some()
+    {
+        return None;
+    }
+    Some(MatchKey::Text(v.to_lowercase()))
+}
+
 pub(crate) fn build_criteria<'a>(
     value: &'a CalcResult,
     locale: &'a Locale,
@@ -460,7 +506,8 @@ pub(crate) fn build_criteria<'a>(
                 } else if let Some(f) = parse_date_criterion(v, locale) {
                     Box::new(move |x| result_is_equal_to_number(x, f))
                 } else {
-                    Box::new(move |x| result_is_equal_to_string(x, &v.to_lowercase()))
+                    let target = v.to_lowercase();
+                    Box::new(move |x| result_is_equal_to_string(x, &target))
                 }
             }
         }

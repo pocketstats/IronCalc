@@ -231,6 +231,8 @@ pub struct Model<'a> {
     /// (`parse_formulas`), extended when a formula is added. See
     /// `shared_formula_index`.
     pub(crate) shared_formula_lookup: Vec<SharedFormulaLookup>,
+    /// Rows by value for long criteria ranges, so equality criteria needn't scan.
+    pub(crate) match_index: HashMap<(u32, i32, i32, i32), Option<MatchIndex>>,
 }
 
 /// Formula text to index in `Worksheet::shared_formulas`, for one sheet.
@@ -257,6 +259,9 @@ pub(crate) fn build_shared_formula_lookup(shared_formulas: &[String]) -> SharedF
         built_from: shared_formulas.len(),
     }
 }
+
+/// Values to the rows holding them, ascending.
+pub(crate) type MatchIndex = std::sync::Arc<HashMap<crate::functions::util::MatchKey, Vec<i32>>>;
 
 // FIXME: Maybe this should be the same as CellReference
 /// A struct pointing to a cell
@@ -1862,6 +1867,7 @@ impl<'a> Model<'a> {
             evaluation: Evaluation::default(),
             cf_cache: HashMap::new(),
             links: HashMap::new(),
+            match_index: HashMap::new(),
         };
 
         model.parse_formulas();
