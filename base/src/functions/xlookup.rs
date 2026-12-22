@@ -1,6 +1,10 @@
 use crate::expressions::types::CellReferenceIndex;
 use crate::{
-    calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
+    calc_result::CalcResult,
+    cast::calc_result_to_array_node,
+    expressions::parser::{ArrayNode, Node},
+    expressions::token::Error,
+    model::Model,
 };
 
 use super::{
@@ -118,6 +122,109 @@ fn linear_search(
 }
 
 impl<'a> Model<'a> {
+    /// XLOOKUP when the lookup or return argument is a computed array, e.g.
+    /// `XLOOKUP(1, (A1:A9="x")*(B1:B9>1), C1:C9)`.
+    #[allow(clippy::too_many_arguments)]
+    fn xlookup_in_arrays(
+        &mut self,
+        lookup_value: &CalcResult,
+        lookup_array: CalcResult,
+        return_array: CalcResult,
+        if_not_found: CalcResult,
+        match_mode: MatchMode,
+        search_mode: SearchMode,
+        cell: CellReferenceIndex,
+    ) -> CalcResult {
+        let value_error =
+            |message: &str| CalcResult::new_error(Error::VALUE, cell, message.to_string());
+        let lookup = match lookup_array {
+            CalcResult::Array(a) => a,
+            CalcResult::Range { left, right } => self.evaluate_range(left, right),
+            error @ CalcResult::Error { .. } => return error,
+            other => vec![vec![calc_result_to_array_node(other)]],
+        };
+        let rows = lookup.len();
+        let columns = lookup.first().map_or(0, |r| r.len());
+        if rows != 1 && columns != 1 {
+            return value_error("Second argument must be a vector");
+        }
+        let vertical = columns == 1;
+        let items: Vec<CalcResult> = lookup
+            .into_iter()
+            .flatten()
+            .map(|node| match node {
+                ArrayNode::Number(n) => CalcResult::Number(n),
+                ArrayNode::Boolean(b) => CalcResult::Boolean(b),
+                ArrayNode::String(s) => CalcResult::String(s),
+                ArrayNode::Error(e) => CalcResult::new_error(e, cell, String::new()),
+                ArrayNode::Empty => CalcResult::EmptyCell,
+            })
+            .collect();
+        // Binary modes promise sorted data, where a linear scan finds the same item.
+        let search_mode = match search_mode {
+            SearchMode::StartAtLastItem => SearchMode::StartAtLastItem,
+            _ => SearchMode::StartAtFirstItem,
+        };
+        let found = linear_search(lookup_value, &items, search_mode, match_mode);
+        let picked = match return_array {
+            error @ CalcResult::Error { .. } => return error,
+            CalcResult::Range { left, right } => {
+                let size = if vertical {
+                    right.row - left.row
+                } else {
+                    right.column - left.column
+                } + 1;
+                if size as usize != items.len() {
+                    return value_error("Arrays must be of the same size");
+                }
+                let Some(index) = found else {
+                    return if_not_found;
+                };
+                let (mut l, mut r) = (left, right);
+                if vertical {
+                    l.row += index as i32;
+                    r.row = l.row;
+                } else {
+                    l.column += index as i32;
+                    r.column = l.column;
+                }
+                self.evaluate_range(l, r)
+            }
+            other => {
+                let array = match other {
+                    CalcResult::Array(a) => a,
+                    scalar => vec![vec![calc_result_to_array_node(scalar)]],
+                };
+                let size = if vertical {
+                    array.len()
+                } else {
+                    array.first().map_or(0, |r| r.len())
+                };
+                if size != items.len() {
+                    return value_error("Arrays must be of the same size");
+                }
+                let Some(index) = found else {
+                    return if_not_found;
+                };
+                if vertical {
+                    vec![array[index].clone()]
+                } else {
+                    array.iter().map(|r| vec![r[index].clone()]).collect()
+                }
+            }
+        };
+        if picked.len() == 1 && picked[0].len() == 1 {
+            return match picked[0][0].clone() {
+                ArrayNode::Number(n) => CalcResult::Number(n),
+                ArrayNode::Boolean(b) => CalcResult::Boolean(b),
+                ArrayNode::String(s) => CalcResult::String(s),
+                ArrayNode::Error(e) => CalcResult::new_error(e, cell, String::new()),
+                ArrayNode::Empty => CalcResult::EmptyCell,
+            };
+        }
+        CalcResult::Array(picked)
+    }
+
     /// The XLOOKUP function searches a range or an array, and then returns the item corresponding
     /// to the first match it finds. If no match exists, then XLOOKUP can return the closest (approximate) match.
     /// =XLOOKUP(lookup_value, lookup_array, return_array, [if_not_found], [match_mode], [search_mode])
@@ -213,7 +320,25 @@ impl<'a> Model<'a> {
             SearchMode::StartAtFirstItem
         };
         // lookup_array
-        match self.evaluate_node_in_context(&args[1], cell) {
+        let lookup_array = self.evaluate_node_in_context(&args[1], cell);
+        let return_array = match (&lookup_array, &args[2]) {
+            (CalcResult::Error { .. }, _) => return lookup_array,
+            _ => self.evaluate_node_in_context(&args[2], cell),
+        };
+        if matches!(lookup_array, CalcResult::Array(_))
+            || matches!(return_array, CalcResult::Array(_))
+        {
+            return self.xlookup_in_arrays(
+                &lookup_value,
+                lookup_array,
+                return_array,
+                if_not_found,
+                match_mode,
+                search_mode,
+                cell,
+            );
+        }
+        match lookup_array {
             CalcResult::Range { left, right } => {
                 let is_row_vector = if left.row == right.row {
                     false
@@ -228,7 +353,7 @@ impl<'a> Model<'a> {
                     };
                 };
                 // return array
-                match self.evaluate_node_in_context(&args[2], cell) {
+                match return_array {
                     CalcResult::Range {
                         left: result_left,
                         right: result_right,
