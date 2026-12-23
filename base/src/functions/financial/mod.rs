@@ -855,6 +855,10 @@ impl<'a> Model<'a> {
                         }
                     }
                 }
+                CalcResult::Array(array) => match self.values_from_array(array) {
+                    Ok(numbers) => values.extend(numbers.into_iter().flatten()),
+                    Err(error) => return CalcResult::new_error(error, cell, String::new()),
+                },
                 error @ CalcResult::Error { .. } => return error,
                 _ => {
                     // We ignore booleans and strings

@@ -206,43 +206,48 @@ impl<'a> Model<'a> {
         let num_rows = data.len();
         let num_cols = data[0].len();
 
-        let sort_index: usize = if args.len() >= 2 {
-            match self.get_number(&args[1], cell) {
-                Ok(n) => {
-                    let n = n as i64;
-                    if n < 1 {
-                        return CalcResult::new_error(
-                            Error::VALUE,
-                            cell,
-                            "sort_index must be >= 1".to_string(),
-                        );
-                    }
-                    n as usize
+        // Both can be arrays: SORT(A1:C9,{2,1},{1,-1}) sorts by the second
+        // column and then, from high to low, by the first one.
+        let mut sort_indices = vec![1.0];
+        let mut sort_orders = vec![1.0];
+        for (arg, values) in [(1, &mut sort_indices), (2, &mut sort_orders)] {
+            let Some(arg) = args.get(arg) else { continue };
+            let array = match self.eval_to_array(arg, cell) {
+                Ok(array) => array,
+                Err(e) => return e,
+            };
+            values.clear();
+            for value in array.iter().flatten() {
+                match self.cast_to_number(array_node_to_calc_result(value, cell), cell) {
+                    Ok(n) => values.push(n.trunc()),
+                    Err(e) => return e,
                 }
-                Err(e) => return e,
             }
-        } else {
-            1
-        };
-
-        let ascending: bool = if args.len() >= 3 {
-            match self.get_number(&args[2], cell) {
-                Ok(n) => match n as i32 {
-                    1 => true,
-                    -1 => false,
-                    _ => {
-                        return CalcResult::new_error(
-                            Error::VALUE,
-                            cell,
-                            "sort_order must be 1 or -1".to_string(),
-                        )
-                    }
-                },
-                Err(e) => return e,
-            }
-        } else {
-            true
-        };
+        }
+        if sort_indices.iter().any(|n| *n < 1.0) {
+            return CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "sort_index must be >= 1".to_string(),
+            );
+        }
+        if sort_orders.iter().any(|n| n.abs() != 1.0)
+            || (sort_orders.len() != 1 && sort_orders.len() != sort_indices.len())
+        {
+            return CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "sort_order must be 1 or -1".to_string(),
+            );
+        }
+        let keys: Vec<(usize, bool)> = sort_indices
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let order = sort_orders.get(i).unwrap_or(&sort_orders[0]);
+                (*n as usize - 1, *order > 0.0)
+            })
+            .collect();
 
         let by_col: bool = if args.len() >= 4 {
             match self.get_boolean(&args[3], cell) {
@@ -255,35 +260,41 @@ impl<'a> Model<'a> {
 
         if !by_col {
             // Sort rows by column sort_index
-            if sort_index > num_cols {
+            if keys.iter().any(|(key, _)| *key >= num_cols) {
                 return CalcResult::new_error(
                     Error::VALUE,
                     cell,
                     "sort_index exceeds array width".to_string(),
                 );
             }
-            let key_col = sort_index - 1;
-
             let mut row_indices: Vec<usize> = (0..num_rows).collect();
             row_indices.sort_by(|&a, &b| {
-                sort_key_cmp(&data[a][key_col], &data[b][key_col], ascending, cell)
+                keys.iter()
+                    .map(|&(key, ascending)| {
+                        sort_key_cmp(&data[a][key], &data[b][key], ascending, cell)
+                    })
+                    .find(|order| order.is_ne())
+                    .unwrap_or(Ordering::Equal)
             });
 
             CalcResult::Array(row_indices.iter().map(|&r| data[r].clone()).collect())
         } else {
             // Sort columns by row sort_index
-            if sort_index > num_rows {
+            if keys.iter().any(|(key, _)| *key >= num_rows) {
                 return CalcResult::new_error(
                     Error::VALUE,
                     cell,
                     "sort_index exceeds array height".to_string(),
                 );
             }
-            let key_row = sort_index - 1;
-
             let mut col_indices: Vec<usize> = (0..num_cols).collect();
             col_indices.sort_by(|&a, &b| {
-                sort_key_cmp(&data[key_row][a], &data[key_row][b], ascending, cell)
+                keys.iter()
+                    .map(|&(key, ascending)| {
+                        sort_key_cmp(&data[key][a], &data[key][b], ascending, cell)
+                    })
+                    .find(|order| order.is_ne())
+                    .unwrap_or(Ordering::Equal)
             });
 
             CalcResult::Array(

@@ -501,6 +501,15 @@ impl<'a> Model<'a> {
                         }
                     }
                 }
+                CalcResult::Array(array) => match self.values_from_array(array) {
+                    Ok(numbers) => {
+                        for value in numbers.into_iter().flatten() {
+                            seen_value = true;
+                            result *= value;
+                        }
+                    }
+                    Err(error) => return CalcResult::new_error(error, cell, String::new()),
+                },
                 error @ CalcResult::Error { .. } => return error,
                 calc_result => {
                     seen_value = true;

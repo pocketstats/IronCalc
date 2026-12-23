@@ -20,17 +20,45 @@ fn calc_result_to_array_node(result: CalcResult) -> ArrayNode {
     }
 }
 
+/// The part of a range with the given (first, count) rows and columns, as a
+/// reference. A blank in a range is not the same as one in an array: COUNTA
+/// only counts the second one. `None` if `source` is not a range.
+fn part_of_range(
+    source: &CalcResult,
+    rows: (usize, usize),
+    columns: (usize, usize),
+) -> Option<Node> {
+    let CalcResult::Range { left, .. } = source else {
+        return None;
+    };
+    let row1 = left.row + rows.0 as i32;
+    let column1 = left.column + columns.0 as i32;
+    Some(Node::RangeKind {
+        sheet_name: None,
+        sheet_index: left.sheet,
+        absolute_row1: true,
+        absolute_column1: true,
+        row1,
+        column1,
+        absolute_row2: true,
+        absolute_column2: true,
+        row2: row1 + rows.1 as i32 - 1,
+        column2: column1 + columns.1 as i32 - 1,
+    })
+}
+
 impl<'a> Model<'a> {
     /// `=BYCOL(array, lambda)`
     ///
     /// Applies a LAMBDA to each column of `array`, returning a 1-row array of results.
-    /// The lambda receives each column as an N×1 array.
+    /// The lambda receives each column as an N×1 array, or a range if `array` is one.
     pub(crate) fn fn_bycol(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 2 {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let data = match self.eval_to_array(&args[0], cell) {
+        let source = self.evaluate_node_with_reference(&args[0], cell);
+        let data = match self.result_to_array(source.clone(), cell) {
             Ok(d) => d,
             Err(e) => return e,
         };
@@ -48,8 +76,10 @@ impl<'a> Model<'a> {
         let mut results = Vec::with_capacity(num_cols);
 
         for j in 0..num_cols {
-            let column: Vec<Vec<ArrayNode>> = data.iter().map(|row| vec![row[j].clone()]).collect();
-            let result = self.call_lambda(lambda_result.clone(), &[Node::ArrayKind(column)], cell);
+            let column = part_of_range(&source, (0, data.len()), (j, 1)).unwrap_or_else(|| {
+                Node::ArrayKind(data.iter().map(|row| vec![row[j].clone()]).collect())
+            });
+            let result = self.call_lambda(lambda_result.clone(), &[column], cell);
             results.push(calc_result_to_array_node(result));
         }
 
@@ -59,13 +89,14 @@ impl<'a> Model<'a> {
     /// `=BYROW(array, lambda)`
     ///
     /// Applies a LAMBDA to each row of `array`, returning a 1-column array of results.
-    /// The lambda receives each row as a 1×M array.
+    /// The lambda receives each row as a 1×M array, or a range if `array` is one.
     pub(crate) fn fn_byrow(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 2 {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let data = match self.eval_to_array(&args[0], cell) {
+        let source = self.evaluate_node_with_reference(&args[0], cell);
+        let data = match self.result_to_array(source.clone(), cell) {
             Ok(d) => d,
             Err(e) => return e,
         };
@@ -81,12 +112,10 @@ impl<'a> Model<'a> {
 
         let mut results = Vec::with_capacity(data.len());
 
-        for row in &data {
-            let result = self.call_lambda(
-                lambda_result.clone(),
-                &[Node::ArrayKind(vec![row.clone()])],
-                cell,
-            );
+        for (i, row) in data.iter().enumerate() {
+            let row = part_of_range(&source, (i, 1), (0, row.len()))
+                .unwrap_or_else(|| Node::ArrayKind(vec![row.clone()]));
+            let result = self.call_lambda(lambda_result.clone(), &[row], cell);
             results.push(vec![calc_result_to_array_node(result)]);
         }
 

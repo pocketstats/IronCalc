@@ -1,3 +1,4 @@
+use crate::arithmetic::bcast_idx;
 use crate::cast::{calc_result_to_array_node, NumberOrArray};
 use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::expressions::parser::ArrayNode;
@@ -7,7 +8,7 @@ use crate::{
     utils::ParsedReference,
 };
 
-use super::binary_search::binary_search_on_array;
+use super::lift::array_element;
 use super::util::{compare_values, from_wildcard_to_regex, result_matches_regex, values_are_equal};
 
 mod address_areas;
@@ -98,6 +99,52 @@ impl LookupTable {
     }
 }
 
+/// The 0-based index of the largest value smaller than or equal to `target`, in
+/// values sorted in ascending order; the last one if there are several.
+///
+/// Values of another type, blanks and errors are skipped, as Excel does. So
+/// `LOOKUP(2,1/(A1:A9="x"),B1:B9)` finds the last match and `MATCH(1E+306,A:A)`
+/// the last number.
+fn approximate_match(target: &CalcResult, values: &[CalcResult]) -> Option<usize> {
+    let comparable = |value: &CalcResult| {
+        matches!(
+            (target, value),
+            (
+                CalcResult::Number(_) | CalcResult::EmptyCell | CalcResult::EmptyArg,
+                CalcResult::Number(_)
+            ) | (CalcResult::String(_), CalcResult::String(_))
+                | (CalcResult::Boolean(_), CalcResult::Boolean(_))
+        )
+    };
+    // The answer is before `end`, and at or after `found`.
+    let mut found = None;
+    let mut start = 0;
+    let mut end = values.len();
+    while start < end {
+        let middle = (start + end - 1) / 2;
+        let Some(probe) = (middle..end).find(|i| comparable(&values[*i])) else {
+            end = middle;
+            continue;
+        };
+        match compare_values(&values[probe], target) {
+            1 => end = middle,
+            0 => {
+                // The last one of a run of equal values.
+                let run = values[probe..]
+                    .iter()
+                    .take_while(|v| comparable(v) && compare_values(v, target) == 0)
+                    .count();
+                return Some(probe + run - 1);
+            }
+            _ => {
+                found = Some(probe);
+                start = probe + 1;
+            }
+        }
+    }
+    found
+}
+
 /// Finds the 0-based index of `lookup_value` within `search_vector`.
 /// When `is_sorted` is true a binary search is used (assuming ascending order)
 /// returning the largest value smaller than or equal to the target; otherwise a
@@ -109,10 +156,7 @@ fn lookup_index(
     is_sorted: bool,
 ) -> Option<usize> {
     if is_sorted {
-        match binary_search_on_array(lookup_value, search_vector) {
-            -2 => None,
-            l => Some(l as usize),
-        }
+        approximate_match(lookup_value, search_vector)
     } else {
         let result_matches: Box<dyn Fn(&CalcResult) -> bool> =
             if let CalcResult::String(s) = lookup_value {
@@ -466,19 +510,14 @@ impl<'a> Model<'a> {
                     message: "Not found".to_string(),
                 }
             }
-            _ => {
-                // l is the number of elements less than target in the vector
-                let l = binary_search_on_array(&target, &values);
-                if l == -2 {
-                    return CalcResult::Error {
-                        error: Error::NA,
-                        origin: cell,
-                        message: "Not found".to_string(),
-                    };
-                }
-
-                CalcResult::Number(l as f64 + 1.0)
-            }
+            _ => match approximate_match(&target, &values) {
+                Some(l) => CalcResult::Number(l as f64 + 1.0),
+                None => CalcResult::Error {
+                    error: Error::NA,
+                    origin: cell,
+                    message: "Not found".to_string(),
+                },
+            },
         }
     }
 
@@ -852,52 +891,64 @@ impl<'a> Model<'a> {
                 self.evaluate_node_with_reference(&args[index_num], cell)
             }
             Ok(NumberOrArray::Array(index_array)) => {
-                let result = index_array
-                    .iter()
-                    .map(|row| {
-                        row.iter()
-                            .map(|node| self.choose_element(args, node, cell))
-                            .collect()
-                    })
-                    .collect();
-                CalcResult::Array(result)
+                self.choose_from_arrays(args, &index_array, cell)
             }
             Err(calc_err) => calc_err,
         }
     }
 
-    /// Selects the CHOOSE value argument for a single index element and collapses
-    /// it to one array cell. A chosen range is reduced by implicit intersection.
-    fn choose_element(
+    /// CHOOSE with an array of indices. The indices and the values they choose are
+    /// broadcast against each other: `CHOOSE({1,2},A1:A9,C1:C9)` gives a 9x2 array.
+    fn choose_from_arrays(
         &mut self,
         args: &[Node],
-        index_node: &ArrayNode,
+        indices: &[Vec<ArrayNode>],
         cell: CellReferenceIndex,
-    ) -> ArrayNode {
-        let index_num = match index_node {
-            ArrayNode::Number(n) => *n,
-            ArrayNode::Boolean(b) => {
-                if *b {
-                    1.0
-                } else {
-                    0.0
+    ) -> CalcResult {
+        let mut values: Vec<Option<Vec<Vec<ArrayNode>>>> = vec![None; args.len()];
+        let mut chosen = Vec::with_capacity(indices.len());
+        let mut rows = indices.len();
+        let mut columns = indices.first().map_or(0, |row| row.len());
+        for row in indices {
+            let mut chosen_row = Vec::with_capacity(row.len());
+            for node in row {
+                let index = match self.cast_to_number(array_node_to_calc_result(node, cell), cell) {
+                    Ok(f) if f >= 1.0 && (f as usize) < args.len() => Ok(f as usize),
+                    Err(CalcResult::Error { error, .. }) => Err(error),
+                    _ => Err(Error::VALUE),
+                };
+                if let Ok(index) = index {
+                    if values[index].is_none() {
+                        let array = match self.evaluate_node_in_context(&args[index], cell) {
+                            CalcResult::Array(array) => array,
+                            CalcResult::Range { left, right } => self.evaluate_range(left, right),
+                            value => vec![vec![calc_result_to_array_node(value)]],
+                        };
+                        rows = rows.max(array.len());
+                        columns = columns.max(array.first().map_or(0, |r| r.len()));
+                        values[index] = Some(array);
+                    }
                 }
+                chosen_row.push(index);
             }
-            ArrayNode::Empty => 0.0,
-            ArrayNode::String(s) => match self.cast_number(s) {
-                Some(f) => f,
-                None => return ArrayNode::Error(Error::VALUE),
-            },
-            ArrayNode::Error(e) => return ArrayNode::Error(e.clone()),
-        } as usize;
-
-        if index_num < 1 || index_num > (args.len() - 1) {
-            return ArrayNode::Error(Error::VALUE);
+            chosen.push(chosen_row);
         }
-
-        let result = self.evaluate_node_with_reference(&args[index_num], cell);
-        let value = self.implicit_intersection_to_value(result, cell);
-        calc_result_to_array_node(value)
+        let element = |i: usize, j: usize| {
+            let row = chosen.get(bcast_idx(chosen.len(), i)?)?;
+            match row.get(bcast_idx(row.len(), j)?)? {
+                Ok(index) => array_element(values[*index].as_ref()?, i, j).cloned(),
+                Err(error) => Some(ArrayNode::Error(error.clone())),
+            }
+        };
+        CalcResult::Array(
+            (0..rows)
+                .map(|i| {
+                    (0..columns)
+                        .map(|j| element(i, j).unwrap_or(ArrayNode::Error(Error::NA)))
+                        .collect()
+                })
+                .collect(),
+        )
     }
 
     // COLUMNS(reference_or_array)

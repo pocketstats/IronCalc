@@ -137,9 +137,34 @@ impl<'a> Model<'a> {
     ) -> CalcResult {
         let value_error =
             |message: &str| CalcResult::new_error(Error::VALUE, cell, message.to_string());
+        // The number of items before leaving out the end of a whole column.
+        let full_size = match &lookup_array {
+            CalcResult::Range { left, right } => {
+                Some(((right.row - left.row).max(right.column - left.column) + 1) as usize)
+            }
+            _ => None,
+        };
         let lookup = match lookup_array {
             CalcResult::Array(a) => a,
-            CalcResult::Range { left, right } => self.evaluate_range(left, right),
+            CalcResult::Range { left, right } => {
+                match self.clip_to_used_area(
+                    left.sheet,
+                    left.row,
+                    left.column,
+                    right.row,
+                    right.column,
+                ) {
+                    Ok((row, column)) => self.evaluate_range(
+                        left,
+                        CellReferenceIndex {
+                            sheet: left.sheet,
+                            row,
+                            column,
+                        },
+                    ),
+                    Err(message) => return CalcResult::new_error(Error::ERROR, cell, message),
+                }
+            }
             error @ CalcResult::Error { .. } => return error,
             other => vec![vec![calc_result_to_array_node(other)]],
         };
@@ -174,7 +199,7 @@ impl<'a> Model<'a> {
                 } else {
                     right.column - left.column
                 } + 1;
-                if size as usize != items.len() {
+                if size as usize != full_size.unwrap_or(items.len()) {
                     return value_error("Arrays must be of the same size");
                 }
                 let Some(index) = found else {
@@ -325,7 +350,27 @@ impl<'a> Model<'a> {
             (CalcResult::Error { .. }, _) => return lookup_array,
             _ => self.evaluate_node_in_context(&args[2], cell),
         };
-        if matches!(lookup_array, CalcResult::Array(_))
+        // XLOOKUP(x,A1:A9,B1:D9) gives the three cells of the row it finds.
+        let gives_vector = match (&lookup_array, &return_array) {
+            (
+                CalcResult::Range { left, right },
+                CalcResult::Range {
+                    left: result_left,
+                    right: result_right,
+                },
+            ) => {
+                let rows = (right.row - left.row, result_right.row - result_left.row);
+                let columns = (
+                    right.column - left.column,
+                    result_right.column - result_left.column,
+                );
+                (rows.0 > 0 && columns.0 == 0 && rows.0 == rows.1 && columns.1 > 0)
+                    || (rows.0 == 0 && columns.0 > 0 && columns.0 == columns.1 && rows.1 > 0)
+            }
+            _ => false,
+        };
+        if gives_vector
+            || matches!(lookup_array, CalcResult::Array(_))
             || matches!(return_array, CalcResult::Array(_))
         {
             return self.xlookup_in_arrays(

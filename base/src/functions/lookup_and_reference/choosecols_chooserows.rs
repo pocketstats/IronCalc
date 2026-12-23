@@ -1,3 +1,4 @@
+use super::array_node_to_calc_result;
 use crate::{
     calc_result::CalcResult,
     expressions::{parser::Node, token::Error, types::CellReferenceIndex},
@@ -5,6 +6,22 @@ use crate::{
 };
 
 impl<'a> Model<'a> {
+    /// The numbers in `args`, which can be single values or arrays.
+    fn numbers_in_arguments(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+    ) -> Result<Vec<i64>, CalcResult> {
+        let mut numbers = Vec::with_capacity(args.len());
+        for arg in args {
+            for value in self.eval_to_array(arg, cell)?.iter().flatten() {
+                let value = array_node_to_calc_result(value, cell);
+                numbers.push(self.cast_to_number(value, cell)? as i64);
+            }
+        }
+        Ok(numbers)
+    }
+
     // ── CHOOSECOLS ────────────────────────────────────────────────────────────
 
     /// `=CHOOSECOLS(array, col_num1, [col_num2], ...)`
@@ -28,11 +45,11 @@ impl<'a> Model<'a> {
         let num_cols = data[0].len() as i64;
 
         let mut col_indices: Vec<usize> = Vec::with_capacity(args.len() - 1);
-        for arg in &args[1..] {
-            let n = match self.get_number(arg, cell) {
-                Ok(n) => n as i64,
-                Err(e) => return e,
-            };
+        let numbers = match self.numbers_in_arguments(&args[1..], cell) {
+            Ok(numbers) => numbers,
+            Err(e) => return e,
+        };
+        for n in numbers {
             if n == 0 || n.abs() > num_cols {
                 return CalcResult::new_error(
                     Error::VALUE,
@@ -79,11 +96,11 @@ impl<'a> Model<'a> {
         let num_rows = data.len() as i64;
 
         let mut result = Vec::with_capacity(args.len() - 1);
-        for arg in &args[1..] {
-            let n = match self.get_number(arg, cell) {
-                Ok(n) => n as i64,
-                Err(e) => return e,
-            };
+        let numbers = match self.numbers_in_arguments(&args[1..], cell) {
+            Ok(numbers) => numbers,
+            Err(e) => return e,
+        };
+        for n in numbers {
             if n == 0 || n.abs() > num_rows {
                 return CalcResult::new_error(
                     Error::VALUE,

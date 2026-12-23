@@ -50,7 +50,7 @@ fn test_regextest_case_sensitive() {
 fn test_regextest_wrong_arg_count() {
     let mut model = new_empty_model();
     model._set("A1", "=REGEXTEST(\"text\")");
-    model._set("A2", "=REGEXTEST(\"text\", \".\", \"extra\")");
+    model._set("A2", "=REGEXTEST(\"text\", \".\", 0, \"extra\")");
     model.evaluate();
     assert_eq!(model._get_text("A1"), "#ERROR!");
     assert_eq!(model._get_text("A2"), "#ERROR!");
@@ -97,7 +97,7 @@ fn test_regexextract_invalid_regex() {
 fn test_regexextract_wrong_arg_count() {
     let mut model = new_empty_model();
     model._set("A1", "=REGEXEXTRACT(\"text\")");
-    model._set("A2", "=REGEXEXTRACT(\"text\", \".\", \"0\", \"extra\")");
+    model._set("A2", "=REGEXEXTRACT(\"text\", \".\", 0, 0, \"extra\")");
     model.evaluate();
     assert_eq!(model._get_text("A1"), "#ERROR!");
     assert_eq!(model._get_text("A2"), "#ERROR!");
@@ -169,7 +169,10 @@ fn test_regexreplace_invalid_regex() {
 fn test_regexreplace_wrong_arg_count() {
     let mut model = new_empty_model();
     model._set("A1", "=REGEXREPLACE(\"text\", \".\")");
-    model._set("A2", "=REGEXREPLACE(\"text\", \".\", \"x\", \"extra\")");
+    model._set(
+        "A2",
+        "=REGEXREPLACE(\"text\", \".\", \"x\", 0, 0, \"extra\")",
+    );
     model.evaluate();
     assert_eq!(model._get_text("A1"), "#ERROR!");
     assert_eq!(model._get_text("A2"), "#ERROR!");

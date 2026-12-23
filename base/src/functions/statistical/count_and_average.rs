@@ -363,6 +363,14 @@ impl<'a> Model<'a> {
                         }
                     }
                 }
+                CalcResult::Array(array) => {
+                    // As in a range, only the numbers count.
+                    result += array
+                        .iter()
+                        .flatten()
+                        .filter(|v| matches!(v, crate::expressions::parser::ArrayNode::Number(_)))
+                        .count() as f64;
+                }
                 _ => {
                     // Ignore everything else
                 }
@@ -402,14 +410,9 @@ impl<'a> Model<'a> {
                         }
                     }
                 }
-                CalcResult::Array(a) => {
-                    for row in a {
-                        for node in row {
-                            if !matches!(node, crate::expressions::parser::ArrayNode::Empty) {
-                                result += 1.0;
-                            }
-                        }
-                    }
+                CalcResult::Array(array) => {
+                    // The blanks of an array count, unlike those of a range.
+                    result += array.iter().map(|row| row.len()).sum::<usize>() as f64;
                 }
                 _ => {
                     result += 1.0;

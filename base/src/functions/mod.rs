@@ -13,6 +13,7 @@ pub(crate) mod date_and_time;
 mod engineering;
 mod financial;
 mod information;
+pub(crate) mod lift;
 mod logical;
 mod lookup_and_reference;
 mod macros;
@@ -2311,6 +2312,18 @@ impl Function {
 
 impl<'a> Model<'a> {
     pub(crate) fn evaluate_function(
+        &mut self,
+        kind: &Function,
+        args: &[Node],
+        cell: CellReferenceIndex,
+    ) -> CalcResult {
+        match self.lift_single_values(kind, args, cell) {
+            Some(result) => result,
+            None => self.call_function(kind, args, cell),
+        }
+    }
+
+    pub(crate) fn call_function(
         &mut self,
         kind: &Function,
         args: &[Node],

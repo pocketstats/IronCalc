@@ -358,7 +358,15 @@ impl<'a> Model<'a> {
                         }
                     }
                 }
-                CalcResult::Array(_) | CalcResult::Lambda(_) => {
+                CalcResult::Array(array) => {
+                    for value in array.iter().flatten() {
+                        match array_node_to_string(value) {
+                            Ok(text) => result.push_str(&text),
+                            Err(error) => return CalcResult::new_error(error, cell, String::new()),
+                        }
+                    }
+                }
+                CalcResult::Lambda(_) => {
                     return CalcResult::Error {
                         error: Error::NIMPL,
                         origin: cell,
@@ -1081,7 +1089,15 @@ impl<'a> Model<'a> {
                     }
                 }
                 CalcResult::EmptyArg => {}
-                CalcResult::Array(_) | CalcResult::Lambda(_) => {
+                CalcResult::Array(array) => {
+                    for value in array.iter().flatten() {
+                        match array_node_to_string(value) {
+                            Ok(text) => values.push(text),
+                            Err(error) => return CalcResult::new_error(error, cell, String::new()),
+                        }
+                    }
+                }
+                CalcResult::Lambda(_) => {
                     return CalcResult::Error {
                         error: Error::NIMPL,
                         origin: cell,
@@ -1089,6 +1105,10 @@ impl<'a> Model<'a> {
                     }
                 }
             };
+        }
+        if ignore_empty {
+            // Empty text is ignored too, not only blank cells.
+            values.retain(|text| !text.is_empty());
         }
         let result = values.join(&delimiter);
         CalcResult::String(result)

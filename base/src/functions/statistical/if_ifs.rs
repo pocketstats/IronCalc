@@ -2,9 +2,7 @@ use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::expressions::types::CellReferenceIndex;
 use crate::functions::util::{build_criteria, criterion_key, MatchKey};
 use crate::{
-    arithmetic::bcast_idx,
     calc_result::{CalcResult, Range},
-    cast::calc_result_to_array_node,
     expressions::parser::{ArrayNode, Node},
     expressions::token::Error,
     model::Model,
@@ -27,18 +25,6 @@ fn array_node_to_calc_result(node: &ArrayNode, cell: CellReferenceIndex) -> Calc
             message: "".to_string(),
         },
         ArrayNode::Empty => CalcResult::EmptyCell,
-    }
-}
-
-/// The literal formula node for one array element.
-fn array_node_to_node(node: &ArrayNode) -> Node {
-    match node {
-        ArrayNode::Number(n) => Node::NumberKind(*n),
-        ArrayNode::Boolean(b) => Node::BooleanKind(*b),
-        ArrayNode::String(s) => Node::StringKind(s.clone()),
-        ArrayNode::Error(e) => Node::ErrorKind(e.clone()),
-        // As a criterion, an empty cell means 0.
-        ArrayNode::Empty => Node::NumberKind(0.0),
     }
 }
 
@@ -153,36 +139,13 @@ impl<'a> Model<'a> {
         if arrays.is_empty() {
             return None;
         }
-        let rows = arrays.iter().map(|(_, a)| a.len()).max().unwrap_or(0);
-        let columns = arrays
-            .iter()
-            .map(|(_, a)| a.first().map_or(0, |r| r.len()))
-            .max()
-            .unwrap_or(0);
-        let mut call = args.to_vec();
-        let mut output = Vec::with_capacity(rows);
-        for i in 0..rows {
-            let mut out_row = Vec::with_capacity(columns);
-            for j in 0..columns {
-                let mut hole = false;
-                for (index, array) in &arrays {
-                    let element = bcast_idx(array.len(), i)
-                        .and_then(|r| array.get(r))
-                        .and_then(|r| bcast_idx(r.len(), j).and_then(|c| r.get(c)));
-                    match element {
-                        Some(e) => call[*index] = array_node_to_node(e),
-                        None => hole = true,
-                    }
-                }
-                out_row.push(if hole {
-                    ArrayNode::Error(Error::NA)
-                } else {
-                    calc_result_to_array_node(scalar(self, &call, cell))
-                });
-            }
-            output.push(out_row);
-        }
-        Some(CalcResult::Array(output))
+        // As a criterion, an empty cell means 0.
+        let empty = Node::NumberKind(0.0);
+        Some(
+            self.call_per_element(args.to_vec(), &arrays, &empty, |model, call| {
+                scalar(model, call, cell)
+            }),
+        )
     }
 
     pub(crate) fn fn_countif(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {

@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use regex_lite as regex;
 
@@ -60,6 +62,69 @@ pub(crate) fn values_are_equal(left: &CalcResult, right: &CalcResult) -> bool {
     }
 }
 
+/// The place of a character in the order Excel sorts text in: symbols, digits
+/// and then letters, whatever their case. An accented letter goes with the
+/// letter without the accent. The second value tells the two apart.
+fn collation_key(c: char) -> (u32, u32) {
+    const ORDER: &str = " !\"#$%&()*,./:;?@[\\]^_`{|}~+<=>";
+    if c.is_ascii_alphabetic() {
+        return (1000 + c.to_ascii_uppercase() as u32, 0);
+    }
+    if let Some(position) = ORDER.find(c) {
+        return (position as u32, 0);
+    }
+    if c.is_ascii_digit() {
+        return (100 + c as u32, 0);
+    }
+    let upper = c.to_uppercase().next().unwrap_or(c);
+    let base = match upper {
+        'À'..='Å' => 'A',
+        'Ç' => 'C',
+        'È'..='Ë' => 'E',
+        'Ì'..='Ï' => 'I',
+        'Ñ' => 'N',
+        'Ò'..='Ö' => 'O',
+        'Ù'..='Ü' => 'U',
+        'Ý' | 'Ÿ' => 'Y',
+        other => other,
+    };
+    let accent = if base == upper { 0 } else { upper as u32 };
+    (1000 + base as u32, accent)
+}
+
+/// Compares text the way Excel does, both to sort it and with `<` and `>`.
+/// Hyphens and apostrophes, like accents, only count if the rest is the same.
+pub(crate) fn compare_text(left: &str, right: &str) -> Ordering {
+    if left.eq_ignore_ascii_case(right) {
+        return Ordering::Equal;
+    }
+    let ignored = |c: &char| matches!(c, '-' | '\'');
+    let mut left_chars = left.chars().filter(|c| !ignored(c));
+    let mut right_chars = right.chars().filter(|c| !ignored(c));
+    let mut accents = Ordering::Equal;
+    loop {
+        match (left_chars.next(), right_chars.next()) {
+            (None, None) => break,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(l), Some(r)) if l == r => {}
+            (Some(l), Some(r)) => {
+                let (l, r) = (collation_key(l), collation_key(r));
+                if l.0 != r.0 {
+                    return l.0.cmp(&r.0);
+                }
+                accents = accents.then(l.1.cmp(&r.1));
+            }
+        }
+    }
+    accents
+        .then_with(|| {
+            let count = |s: &str| s.chars().filter(ignored).count();
+            count(left).cmp(&count(right))
+        })
+        .then_with(|| left.to_uppercase().cmp(&right.to_uppercase()))
+}
+
 // In Excel there are two ways of comparing cell values.
 // The old school comparison valid in formulas like D3 < D4 or HLOOKUP,... cast empty cells into empty strings or 0
 // For the new formulas like XLOOKUP or SORT an empty cell is always larger than anything else.
@@ -81,13 +146,7 @@ pub(crate) fn compare_values(left: &CalcResult, right: &CalcResult) -> i32 {
         (CalcResult::Number(_value1), CalcResult::String(_value2)) => -1,
         (CalcResult::Number(_value1), CalcResult::Boolean(_value2)) => -1,
         (CalcResult::String(value1), CalcResult::String(value2)) => {
-            let value1 = value1.to_uppercase();
-            let value2 = value2.to_uppercase();
-            match value1.cmp(&value2) {
-                std::cmp::Ordering::Less => -1,
-                std::cmp::Ordering::Equal => 0,
-                std::cmp::Ordering::Greater => 1,
-            }
+            compare_text(value1, value2) as i32
         }
         (CalcResult::String(_value1), CalcResult::Boolean(_value2)) => -1,
         (CalcResult::Boolean(value1), CalcResult::Boolean(value2)) => {

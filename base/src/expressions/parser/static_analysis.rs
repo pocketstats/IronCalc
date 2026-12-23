@@ -1,4 +1,4 @@
-use crate::functions::Function;
+use crate::functions::{lift::decides_lifting, Function};
 
 use super::Node;
 
@@ -392,7 +392,7 @@ pub(crate) fn run_static_analysis_on_node(node: &Node) -> StaticResult {
 
 // If all the arguments are scalars the function will return a scalar
 // If any of the arguments is a range or an array it will return an array
-fn scalar_arguments(args: &[Node]) -> StaticResult {
+fn scalar_arguments<'n>(args: impl IntoIterator<Item = &'n Node>) -> StaticResult {
     let mut n = 0;
     let mut m = 0;
     for arg in args {
@@ -411,6 +411,41 @@ fn scalar_arguments(args: &[Node]) -> StaticResult {
         return StaticResult::Scalar;
     }
     StaticResult::Array(n, m)
+}
+
+/// The result of the functions that are called once per element of an array
+/// given for a single value. `None` if the function is not one of them, or if
+/// its result doesn't only depend on that.
+fn lifted_static_result(kind: &Function, args: &[Node]) -> Option<StaticResult> {
+    let count = args.len();
+    if !(0..count).any(|i| decides_lifting(kind, i, count)) {
+        return None;
+    }
+    let deciding = (0..count).filter(|i| decides_lifting(kind, *i, count));
+    let result = scalar_arguments(deciding.map(|i| &args[i]));
+    match (kind, result) {
+        (Function::Index | Function::Xlookup, StaticResult::Scalar) => None,
+        (Function::N, StaticResult::Range(..)) => Some(StaticResult::Scalar),
+        (Function::Index, _) => Some(StaticResult::Unknown),
+        (Function::Ifs | Function::Switch, _) => Some(scalar_arguments(args)),
+        (_, result) => Some(result),
+    }
+}
+
+/// XLOOKUP gives a whole row (or column) if the return range has several.
+fn static_analysis_xlookup(args: &[Node]) -> StaticResult {
+    let (Some(lookup), Some(result)) = (args.get(1), args.get(2)) else {
+        return StaticResult::Scalar;
+    };
+    match (
+        run_static_analysis_on_node(lookup),
+        run_static_analysis_on_node(result),
+    ) {
+        (StaticResult::Range(a, b), StaticResult::Range(c, d)) if a != c || b != d => {
+            StaticResult::Unknown
+        }
+        _ => StaticResult::Scalar,
+    }
 }
 
 // We only care if the function can return a range or not
@@ -671,13 +706,13 @@ fn args_signature_sheet(arg_count: usize) -> Vec<Signature> {
 
 fn args_signature_hlookup(arg_count: usize) -> Vec<Signature> {
     if arg_count == 3 {
-        vec![Signature::Vector, Signature::Vector, Signature::Scalar]
+        vec![Signature::Scalar, Signature::Vector, Signature::Scalar]
     } else if arg_count == 4 {
         vec![
-            Signature::Vector,
-            Signature::Vector,
             Signature::Scalar,
             Signature::Vector,
+            Signature::Scalar,
+            Signature::Scalar,
         ]
     } else {
         vec![Signature::Error; arg_count]
@@ -703,9 +738,9 @@ fn args_signature_index(arg_count: usize) -> Vec<Signature> {
 
 fn args_signature_lookup(arg_count: usize) -> Vec<Signature> {
     if arg_count == 2 {
-        vec![Signature::Vector, Signature::Vector]
+        vec![Signature::Scalar, Signature::Vector]
     } else if arg_count == 3 {
-        vec![Signature::Vector, Signature::Vector, Signature::Vector]
+        vec![Signature::Scalar, Signature::Vector, Signature::Vector]
     } else {
         vec![Signature::Error; arg_count]
     }
@@ -713,9 +748,9 @@ fn args_signature_lookup(arg_count: usize) -> Vec<Signature> {
 
 fn args_signature_match(arg_count: usize) -> Vec<Signature> {
     if arg_count == 2 {
-        vec![Signature::Vector, Signature::Vector]
+        vec![Signature::Scalar, Signature::Vector]
     } else if arg_count == 3 {
-        vec![Signature::Vector, Signature::Vector, Signature::Scalar]
+        vec![Signature::Scalar, Signature::Vector, Signature::Scalar]
     } else {
         vec![Signature::Error; arg_count]
     }
@@ -759,7 +794,6 @@ fn args_signature_xlookup(arg_count: usize) -> Vec<Signature> {
         return vec![Signature::Error; arg_count];
     }
     let mut result = vec![Signature::Scalar; arg_count];
-    result[0] = Signature::Vector;
     result[1] = Signature::Vector;
     result[2] = Signature::Vector;
     result
@@ -1191,9 +1225,9 @@ fn get_function_args_signature(kind: &Function, arg_count: usize) -> Vec<Signatu
         Function::Right => args_signature_scalars(arg_count, 2, 1),
         Function::Search => args_signature_scalars(arg_count, 2, 1),
         Function::Substitute => args_signature_scalars(arg_count, 3, 1),
-        Function::Regexextract => args_signature_scalars(arg_count, 2, 1),
-        Function::Regexreplace => args_signature_scalars(arg_count, 3, 0),
-        Function::Regextest => args_signature_scalars(arg_count, 2, 0),
+        Function::Regexextract => args_signature_scalars(arg_count, 2, 2),
+        Function::Regexreplace => args_signature_scalars(arg_count, 3, 2),
+        Function::Regextest => args_signature_scalars(arg_count, 2, 1),
         Function::T => args_signature_scalars(arg_count, 1, 0),
         Function::Text => args_signature_scalars(arg_count, 2, 0),
         Function::Textafter => args_signature_textafter(arg_count),
@@ -1721,6 +1755,9 @@ fn get_function_args_signature(kind: &Function, arg_count: usize) -> Vec<Signatu
 
 // Returns the type of the result (Scalar, Array or Range) depending on the arguments
 fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
+    if let Some(result) = lifted_static_result(kind, args) {
+        return result;
+    }
     match kind {
         Function::And => StaticResult::Scalar,
         Function::False => StaticResult::Scalar,
@@ -1810,7 +1847,7 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Vstack => StaticResult::Unknown,
         Function::Wrapcols => StaticResult::Unknown,
         Function::Wraprows => StaticResult::Unknown,
-        Function::Xlookup => not_implemented(args),
+        Function::Xlookup => static_analysis_xlookup(args),
         Function::Xmatch => not_implemented(args),
         Function::Trimrange => StaticResult::Unknown,
         Function::Sort => StaticResult::Unknown,
@@ -1847,7 +1884,7 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Search => scalar_arguments(args),
         Function::Substitute => scalar_arguments(args),
         Function::Regexextract => {
-            if args.len() == 3 {
+            if args.len() > 2 {
                 StaticResult::Unknown
             } else {
                 not_implemented(args)
